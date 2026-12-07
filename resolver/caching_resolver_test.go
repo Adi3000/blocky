@@ -87,6 +87,22 @@ var _ = Describe("CachingResolver", func() {
 	})
 
 	Describe("Caching responses", func() {
+		DescribeTable("rejects invalid question counts without accessing the cache or forwarding", func(count int) {
+			req := newRequest("example.invalid.", A)
+			q := req.Req.Question[0]
+			req.Req.Question = make([]dns.Question, count)
+			for i := range req.Req.Question {
+				req.Req.Question[i] = q
+			}
+			sut.resultCache = cacheMock // No reads or writes expected.
+
+			resp, err := sut.Resolve(ctx, req)
+			Expect(err).Should(Succeed())
+			Expect(resp).ShouldNot(BeNil())
+			Expect(resp.Res.Rcode).Should(Equal(dns.RcodeFormatError))
+			m.AssertNotCalled(GinkgoT(), "Resolve", mock.Anything)
+		}, Entry("no questions", 0), Entry("two questions", 2))
+
 		When("the authority section contains a signature", func() {
 			var sig *dns.RRSIG
 			BeforeEach(func() {
@@ -144,6 +160,53 @@ var _ = Describe("CachingResolver", func() {
 				packed, ttl := sut.reloadCacheEntry(ctx, util.GenerateCacheKey(A, "example.com"))
 				Expect(packed).To(BeNil())
 				Expect(ttl).To(BeZero())
+			})
+
+			DescribeTable("stores a negative entry no longer than the negative caching time", func(rcode int) {
+				mockAnswer.Rcode = rcode
+				mockAnswer.Answer = nil
+				sig.Hdr.Ttl, sig.OrigTtl = 3600, 3600
+				sut.resultCache = cacheMock
+				cacheMock.On("Get", mock.Anything).Return((*[]byte)(nil), time.Duration(0)).Once()
+				cacheMock.On("Put", mock.Anything, mock.Anything, time.Minute).Once()
+				Expect(sut.Resolve(ctx, newRequest("example.com.", A))).To(HaveResponseType(ResponseTypeRESOLVED))
+			}, Entry("NXDOMAIN", dns.RcodeNameError), Entry("NODATA", dns.RcodeSuccess))
+		})
+
+		When("the answer section contains a signature", func() {
+			var sig *dns.RRSIG
+			BeforeEach(func() {
+				sutConfig.MaxCachingTime = config.Duration(time.Minute)
+				mockAnswer, _ = util.NewMsgWithAnswer("example.com.", 300, A, "192.0.2.1")
+				sig = &dns.RRSIG{
+					Hdr:         dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 300},
+					TypeCovered: dns.TypeA, OrigTtl: 300, Expiration: ^uint32(0), SignerName: "example.com.",
+				}
+				mockAnswer.Answer = append(mockAnswer.Answer, sig)
+			})
+			JustBeforeEach(func() {
+				sut.resultCache = cacheMock
+				cacheMock.On("Get", mock.Anything).Return((*[]byte)(nil), time.Duration(0)).Once()
+			})
+
+			It("stores the entry no longer than the maximum caching time", func() {
+				cacheMock.On("Put", mock.Anything, mock.Anything, time.Minute).Once()
+				res, err := sut.Resolve(ctx, newRequest("example.com.", A))
+				Expect(err).Should(Succeed())
+				Expect(res.Res.Answer[0].Header().Ttl).To(Equal(uint32(60)))
+			})
+
+			It("stores the entry no longer than the original TTL of the signature", func() {
+				sig.OrigTtl = 20
+				cacheMock.On("Put", mock.Anything, mock.Anything, 20*time.Second).Once()
+				res, err := sut.Resolve(ctx, newRequest("example.com.", A))
+				Expect(err).Should(Succeed())
+				Expect(res.Res.Answer[1].Header().Ttl).To(Equal(uint32(20)))
+			})
+
+			It("does not store an entry whose signature has expired", func() {
+				sig.Expiration = 1
+				Expect(sut.Resolve(ctx, newRequest("example.com.", A))).To(HaveResponseType(ResponseTypeRESOLVED))
 			})
 		})
 
@@ -786,6 +849,33 @@ var _ = Describe("CachingResolver", func() {
 				})
 			})
 		})
+		When("Some query returns truncated NXDOMAIN response", func() {
+			BeforeEach(func() {
+				mockAnswer.Rcode = dns.RcodeNameError
+				mockAnswer.Truncated = true
+			})
+			It("Should not be cached", func() {
+				By("first request", func() {
+					Expect(sut.Resolve(ctx, newRequest("nxdomain.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							HaveReturnCode(dns.RcodeNameError),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("second request", func() {
+					Expect(sut.Resolve(ctx, newRequest("nxdomain.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							HaveReturnCode(dns.RcodeNameError),
+						))
+
+					Expect(m.Calls).Should(HaveLen(2))
+				})
+			})
+		})
 	})
 
 	Describe("Responses with CD flag should not be cached", func() {
@@ -820,6 +910,156 @@ var _ = Describe("CachingResolver", func() {
 				})
 			})
 		})
+		When("Some query returns NXDOMAIN response with CD flag", func() {
+			BeforeEach(func() {
+				mockAnswer.Rcode = dns.RcodeNameError
+				mockAnswer.CheckingDisabled = true
+			})
+			It("Should not be cached", func() {
+				By("first request", func() {
+					Expect(sut.Resolve(ctx, newRequest("nxdomain.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							HaveReturnCode(dns.RcodeNameError),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("second request", func() {
+					Expect(sut.Resolve(ctx, newRequest("nxdomain.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							HaveReturnCode(dns.RcodeNameError),
+						))
+
+					Expect(m.Calls).Should(HaveLen(2))
+				})
+			})
+		})
+		When("Some query with CD flag returns response without it", func() {
+			BeforeEach(func() {
+				mockAnswer, _ = util.NewMsgWithAnswer("unchecked.example.", 180, A, "192.0.2.1")
+			})
+			It("Should not be cached", func() {
+				By("request with CD flag", func() {
+					request := newRequest("unchecked.example.", A)
+					request.Req.CheckingDisabled = true
+
+					Expect(sut.Resolve(ctx, request)).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							BeDNSRecord("unchecked.example.", A, "192.0.2.1"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("request without CD flag", func() {
+					Expect(sut.Resolve(ctx, newRequest("unchecked.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							BeDNSRecord("unchecked.example.", A, "192.0.2.1"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(2))
+				})
+			})
+		})
+	})
+
+	Describe("Responses to another question should not be cached", func() {
+		When("Some query returns the response to another question", func() {
+			BeforeEach(func() {
+				mockAnswer, _ = util.NewMsgWithAnswer("other.example.", 180, A, "192.0.2.7")
+				mockAnswer.Question = []dns.Question{{Name: "other.example.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+			})
+			It("Should not be cached", func() {
+				By("first request", func() {
+					Expect(sut.Resolve(ctx, newRequest("asked.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							BeDNSRecord("other.example.", A, "192.0.2.7"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("second request", func() {
+					Expect(sut.Resolve(ctx, newRequest("asked.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							BeDNSRecord("other.example.", A, "192.0.2.7"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(2))
+				})
+			})
+		})
+		When("Some query returns the response with its question in another case", func() {
+			BeforeEach(func() {
+				mockAnswer, _ = util.NewMsgWithAnswer("asked.example.", 180, A, "192.0.2.7")
+				mockAnswer.Question = []dns.Question{{Name: "ASKED.example.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+			})
+			It("Should be cached", func() {
+				By("first request", func() {
+					Expect(sut.Resolve(ctx, newRequest("asked.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeRESOLVED),
+							BeDNSRecord("asked.example.", A, "192.0.2.7"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("second request", func() {
+					Expect(sut.Resolve(ctx, newRequest("asked.example.", A))).
+						Should(SatisfyAll(
+							HaveResponseType(ResponseTypeCACHED),
+							BeDNSRecord("asked.example.", A, "192.0.2.7"),
+						))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+			})
+		})
+	})
+
+	Describe("A request that is no recursive query in class IN should not use the cache", func() {
+		DescribeTable("Should be passed on, and its response should not be cached",
+			func(change func(req *dns.Msg)) {
+				changed := func() *Request {
+					request := newRequest("example.com.", A)
+					change(request.Req)
+
+					return request
+				}
+
+				By("request of that form", func() {
+					Expect(sut.Resolve(ctx, changed())).
+						Should(HaveResponseType(ResponseTypeRESOLVED))
+
+					Expect(m.Calls).Should(HaveLen(1))
+				})
+
+				By("ordinary request", func() {
+					Expect(sut.Resolve(ctx, newRequest("example.com.", A))).
+						Should(HaveResponseType(ResponseTypeRESOLVED))
+
+					Expect(m.Calls).Should(HaveLen(2))
+				})
+
+				By("request of that form again", func() {
+					Expect(sut.Resolve(ctx, changed())).
+						Should(HaveResponseType(ResponseTypeRESOLVED))
+
+					Expect(m.Calls).Should(HaveLen(3))
+				})
+			},
+			Entry("opcode NOTIFY", func(req *dns.Msg) { req.Opcode = dns.OpcodeNotify }),
+			Entry("class CH", func(req *dns.Msg) { req.Question[0].Qclass = dns.ClassCHAOS }),
+			Entry("RD flag clear", func(req *dns.Msg) { req.RecursionDesired = false }),
+		)
 	})
 
 	Describe("A request that is asked again should not be answered from the cache", func() {
@@ -983,6 +1223,19 @@ var _ = Describe("CachingResolver", func() {
 			BeforeEach(func() {
 				mockAnswer, _ = util.NewMsgWithAnswer("example.com.", 123, A, "1.2.3.4")
 				mockAnswer.CheckingDisabled = true
+			})
+
+			It("is not cached or published (matches putInCache's isResponseCacheable gate)", func() {
+				packed, ttl := sut.reloadCacheEntry(ctx, cacheKey)
+				Expect(packed).Should(BeNil())
+				Expect(ttl).Should(BeZero())
+			})
+		})
+
+		When("the reloaded response is that to another question", func() {
+			BeforeEach(func() {
+				mockAnswer, _ = util.NewMsgWithAnswer("other.example.", 123, A, "1.2.3.4")
+				mockAnswer.Question = []dns.Question{{Name: "other.example.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
 			})
 
 			It("is not cached or published (matches putInCache's isResponseCacheable gate)", func() {
@@ -1195,8 +1448,8 @@ var _ = Describe("CachingResolver", func() {
 
 				By("second request", func() {
 					// A non-empty answer section does not make this a positive entry:
-					// putInCache stores every NXDOMAIN with the negative cache time, so
-					// that -- not the CNAME's TTL -- is the baseline to age from.
+					// an NXDOMAIN without signatures is stored with the negative cache time
+					// (cacheLifetime), so that -- not the CNAME's TTL -- is the baseline to age from.
 					Eventually(sut.Resolve, "2s").
 						WithContext(ctx).
 						WithArguments(newRequest("example.com.", A)).

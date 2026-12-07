@@ -576,6 +576,7 @@ Custom DNS supports multiple record types (A, AAAA, CNAME, TXT, SRV, HTTPS, SVCB
 | customTTL           | duration used for simple mappings (no unit is minutes) | no        | 1h            | Time-to-live for DNS records defined in the mapping section                                |
 | rewrite             | string: string (domain: domain)                        | no        |               | Domain rewriting rules applied before DNS resolution                                       |
 | mapping             | string: string (hostname: address list)                | no        |               | Simple domain to IP mappings                                                               |
+| clientMapping       | client: mapping (client identifier: hostname: address list) | no   |               | Simple domain to IP mappings for particular clients, see [Per-client mapping](#per-client-mapping) |
 | zone                | string containing a DNS Zone                           | no        |               | DNS zone file content for more complex configurations                                      |
 | filterUnmappedTypes | boolean                                                | no        | true          | Whether to filter query types that aren't defined for a domain or forward them to upstream |
 
@@ -600,6 +601,85 @@ This configuration will resolve:
 ### Subdomain Resolution
 
 Custom DNS automatically resolves subdomains of defined domains. For example, with the above configuration, queries for `my.printer.lan` or `any.subdomain.of.printer.lan` will also resolve to `192.168.178.3`.
+
+### Per-client mapping
+
+With `clientMapping`, a name can resolve differently depending on which client asks (split-horizon DNS). Each entry
+is keyed by the clients it applies to and holds a mapping in the same format as `mapping`:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      mapping:
+        printer.lan: 192.168.178.3
+      clientMapping:
+        # clients on the LAN get the internal address
+        192.168.68.0/22:
+          www.domain.io: 192.168.1.75
+        # clients on the overlay network get another one
+        192.168.128.0/22:
+          www.domain.io: 100.64.0.5
+        # this one device on the LAN gets the public answer, from upstream
+        192.168.68.10: {}
+    ```
+
+    Every client resolves `printer.lan` to `192.168.178.3`. `www.domain.io` resolves to `192.168.1.75` for LAN clients,
+    to `100.64.0.5` for overlay clients, and through the upstream resolvers for everyone else, `192.168.68.10` included.
+
+A client is identified like in [blocking client groups](#client-groups): by client name (see
+[Client name lookup](#client-name-lookup)), with `*`, `?` and `[...]` wildcards allowed, by IP address or by subnet in
+CIDR notation. Several identifiers can share one entry, separated by commas (`laptop,phone*,192.168.178.20`).
+A fully qualified domain name is compared to the client names only; unlike in client groups, it is not resolved to
+addresses. Each client may appear in only one entry.
+
+**Exactly one entry applies to a client**, the most specific one that matches it:
+
+1. a client name (a name without wildcards before one with wildcards, see 3.)
+2. the client's IP address
+3. a client name with wildcards
+4. the subnet with the longest prefix
+
+Entries that are not chosen do not apply at all, so an entry for one address can carve a device out of its subnet's
+entry, even with an empty mapping as above.
+
+The usual [subdomain resolution](#subdomain-resolution) tries the queried name first and then each parent. For a
+client with an entry, every one of those names is looked up in the client's entry first and then in `mapping` and
+`zone`; the most specific name found anywhere answers. So the most specific name wins, and on the same name the
+client's entry wins:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      mapping:
+        ha.home.lan: 192.168.178.10
+        corp.lan: 192.168.178.30
+        printer.lan: 192.168.178.3
+      clientMapping:
+        192.168.68.0/22:
+          home.lan: 192.168.68.22
+          vpn.corp.lan: 192.168.68.30
+          printer.lan: 192.168.68.3
+    ```
+
+    For a client in `192.168.68.0/22`: `ha.home.lan` resolves to `192.168.178.10` (the more specific global name),
+    `nas.home.lan` to `192.168.68.22`, `vpn.corp.lan` to `192.168.68.30`, `mail.corp.lan` to `192.168.178.30`
+    and `printer.lan` to `192.168.68.3`.
+
+A name in the client's entry replaces the records of the same name in `mapping` and `zone` entirely, whatever their
+types. With `filterUnmappedTypes: true`, a query for a type the client's entry does not define for that name (an
+`AAAA` query for a name mapped to an IPv4 address only, say) gets an empty answer, even if `mapping` defines that
+type for the same name; with `false`, it is forwarded upstream.
+
+`customTTL`, `rewrite` and [CNAME resolution](#cname-resolution) apply to client entries as they do to `mapping`;
+a CNAME's target is resolved as the same client sees it. The `zone` applies to every client.
+[Reverse lookups](#reverse-dns) answer with the names the asking client resolves locally: the addresses of its entry,
+and those of `mapping` and `zone` except for names its entry also holds. Resolving client names from custom DNS
+([Client name lookup](#client-name-lookup)) uses `mapping` and `zone` only.
+
+Answers from custom DNS, per-client ones included, never pass through the [cache](#caching), so one client's answer is
+never served to another.
 
 ### Domain Rewriting
 
@@ -1062,14 +1142,14 @@ With following parameters you can tune the caching behavior:
 
 | Parameter                     | Type            | Mandatory | Default value | Description                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ----------------------------- | --------------- | --------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| caching.minTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (min value). If <=0, use response's TTL, if >0 use this value, if TTL is smaller. With [DNSSEC validation](#dnssec-validation), a response that gets the AD flag is held in the cache for this time too, and sent to clients with no more than the TTL that its zone signed                                                                                                                                                                                                                                                                                            |
+| caching.minTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (min value). If <=0, use response's TTL, if >0 use this value, if TTL is smaller. Not used for a response whose answer or authority section has DNSSEC signatures (RRSIG records, which [DNSSEC validation](#dnssec-validation) requests with every query): such a response is cached for no longer than the smallest TTL of the records of these two sections, each signature counted with no more than the TTL that its zone signed and the time until it expires                                                                                                                                                                                                                                                                                            |
 | caching.maxTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (max value). If <0, do not cache responses. If 0, use TTL. If > 0, use this value, if TTL is greater                                                                                                                                                                                                                                                                        |
 | caching.maxItemsCount         | int             | no        | 0 (unlimited) | Max number of cache entries (responses) to be kept in cache (soft limit). Default (0): unlimited. Useful on systems with limited amount of RAM.                                                                                                                                                                                                                                                                |
 | caching.prefetching           | bool            | no        | false         | if true, blocky will preload DNS results for often used queries (default: names queried more than 5 times in a 2 hour time window). Results in cache will be loaded again on their expire (TTL). This improves the response time for often used queries, but significantly increases external traffic. It is recommended to increase "minTime" to reduce the number of prefetch queries to external resolvers. |
 | caching.prefetchExpires       | duration format | no        | 2h            | Prefetch track time window                                                                                                                                                                                                                                                                                                                                                                                     |
 | caching.prefetchThreshold     | int             | no        | 5             | Name queries threshold for prefetch                                                                                                                                                                                                                                                                                                                                                                            |
 | caching.prefetchMaxItemsCount | int             | no        | 0 (unlimited) | Max number of domains to be kept in cache for prefetching (soft limit). Default (0): unlimited. Useful on systems with limited amount of RAM.                                                                                                                                                                                                                                                                  |
-| caching.cacheTimeNegative     | duration format | no        | 30m           | Time how long negative results (NXDOMAIN response or empty result) are cached. A value of -1 will disable caching for negative results.                                                                                                                                                                                                                                                                        |
+| caching.cacheTimeNegative     | duration format | no        | 30m           | Time how long negative results (NXDOMAIN response or empty result) are cached. A value of -1 will disable caching for negative results. The limit that `caching.minTime` describes for a response with DNSSEC signatures applies to a negative result too                                                                                                                                                                                                                                                                        |
 | caching.exclude               | Regex list      | no        |               | Exclusions rules as regex expressions of domains that won't be cached at all. Such as: /lan$/ or /^.*\.host\.com$/                                                                                                                                                                                                                                                                                                 |
 
 !!! example
@@ -1307,7 +1387,7 @@ You can choose which information from processed DNS request and response should 
 - `clientName`: resolved client name(s) from the origins request
 - `responseReason`: reason for the response (e.g. from which upstream resolver), response type and code. For blocked
   queries the reason also names the matched rule per group, e.g. `BLOCKED (ads: *.docler.com)`, so you can tell which
-  denylist entry caused the block
+  denylist entry caused the block. With `log.privacy` enabled, only the group names are logged, e.g. `BLOCKED (ads)`
 - `responseAnswer`: returned DNS answer
 - `question`: DNS question from the request
 - `duration`: request processing time in milliseconds
@@ -1498,6 +1578,14 @@ for any name in `resolver.arpa.` (e.g. `_dns.resolver.arpa.`) are answered local
 forwarded upstream. Without this, stub resolvers (notably recent iOS/Android) can pick up a DDR answer from the
 upstream and silently upgrade to that upstream, bypassing blocky.
 
+The locally-served zones `home.arpa.` ([RFC 8375](https://www.rfc-editor.org/rfc/rfc8375)) and `service.arpa.`
+([RFC 9665](https://www.rfc-editor.org/rfc/rfc9665), used by Thread and Matter devices) are answered locally as
+empty zones: NODATA at the zone apex, NXDOMAIN for every name below it. Only DS queries for the zone apex are
+forwarded, so DNSSEC-validating clients receive the parent zone's proof that the zones are unsigned. If a local
+server answers these zones, for example a router or a Thread border router acting as SRP registrar for
+`default.service.arpa.`, map the zone to it with [`conditional`](#conditional-dns-resolution). Conditional mappings
+take precedence over this handling, so the rest of the special-use domain protection stays enabled.
+
 Configuration parameters:
 
 | Parameter                           | Type | Mandatory | Default value | Description                                                                                   |
@@ -1540,7 +1628,7 @@ When DNSSEC validation is enabled, Blocky will:
 - Return the data without validating it, and without the AD flag, to a client that set the Checking Disabled (CD) bit, since that client validates itself (RFC 4035 §3.2.2)
 - Set the Authenticated Data (AD) flag only after successful validation
 - Remove the records of the additional section, except the EDNS OPT record, from a response that gets the AD flag: nothing validates them, and the flag does not cover them (RFC 4035 §3.2.3)
-- Send no record set of a response that gets the AD flag with a longer TTL than its signature allows: the TTL that the zone signed, and no longer than the time until the signature expires (RFC 4035 §5.3.3). This bounds the TTL that the client gets, not the time for which Blocky's own cache holds the response: that is set by `caching.minTime` and `caching.maxTime`, and a cached response is validated again every time it is served
+- Send no record set of a response that gets the AD flag with a longer TTL than its signature allows: the TTL that the zone signed, and no longer than the time until the signature expires (RFC 4035 §5.3.3). Blocky's own cache holds the response for no longer than that either, whatever `caching.minTime` is (see [Caching](#caching)), and a cached response is validated again every time it is served
 - Add the Extended DNS Error (EDE) code per RFC 8914 that says why validation failed (see [Validation Results](#validation-results))
 
 Independently of this setting, Blocky normalizes every response against the DNSSEC-related bits of the query it answers, because the client's DO bit is not necessarily the one used towards the upstream:
@@ -1620,7 +1708,7 @@ Blocky classifies DNSSEC validation results into four categories:
 | Result          | Description                                                          | Response Handling                        |
 | --------------- | -------------------------------------------------------------------- | ---------------------------------------- |
 | **Secure**      | Valid DNSSEC signatures and complete chain of trust for every part of the response | AD flag set, response returned           |
-| **Insecure**    | The domain, or a part of the answer such as the target of a CNAME, is in a zone that its parent zone proves to be unsigned, or is a name that does not exist in a range that NSEC3 Opt-Out leaves open for unsigned delegations (RFC 5155 §9.2) | AD flag cleared, response returned       |
+| **Insecure**    | The domain, or a part of the answer such as the target of a CNAME, is in a zone that its parent zone proves to be unsigned, or that has DS records, none with both a key algorithm and a digest type that blocky supports (see [Supported Algorithms](#supported-algorithms)), or is a name that does not exist in a range that NSEC3 Opt-Out leaves open for unsigned delegations (RFC 5155 §9.2) | AD flag cleared, response returned       |
 | **Bogus**       | Invalid DNSSEC signatures or broken chain of trust, missing signatures or proofs in a signed zone, records that do not answer the question, a validation that needs more work than its limits allow (see [DoS Protection](#dos-protection)), or, for a name below a trust anchor, a validation that cannot be completed because a DNSKEY or DS lookup fails (RFC 4035 §5.5) | SERVFAIL returned with the EDE code that says why (see below), response type `BOGUS` |
 | **Indeterminate** | No trust anchor is above the name, so nothing says whether its zone is signed (RFC 4033 §5). This needs custom trust anchors without one for the root: no lookup is made for such a name | AD flag cleared, response returned |
 
@@ -1647,9 +1735,11 @@ the client gets:
   asked as usual, and so is one of a client that sets the CD bit. A validation that ran out of its limits (see
   [DoS Protection](#dos-protection)) is not kept. Other names of a zone that fails validation cost two upstream
   queries and two validations each.
-- With [DNS64](#dns64), a synthesized AAAA response for a name in a signed zone fails validation when the cache
-  serves it again: it comes back as an upstream response without signatures. It is then asked again and synthesized
-  anew, for every query.
+- With [DNS64](#dns64), the AAAA response and the A response that AAAA records are synthesized from are validated
+  one after the other, each as a response of its own, with a second ask and limits of its own (see
+  [DoS Protection](#dos-protection)). When one of the two fails validation, the client gets its SERVFAIL, and
+  nothing is synthesized. Neither response is validated for a client that sets the CD bit: unless it sets the DO
+  bit too, synthesis goes on with the two responses as they are.
 
 Validation needs an upstream resolver that passes on every DNSSEC record of an answer. When a resolver leaves a part
 of a proof out of both responses, the query is answered SERVFAIL although the zone is signed correctly, and nothing
@@ -1727,7 +1817,7 @@ Blocky supports the following DNSSEC algorithms per RFC 8624:
 | ECDSAP384SHA384 | 14 | Recommended | Strong |
 | ED25519   | 15 | Recommended | Very Strong |
 
-Signatures of other algorithms, ED448 (16) among them, do not verify.
+Blocky verifies no signature of another algorithm, ED448 (16) among them. It uses a DS record only if it supports both the key algorithm and the digest type of that record: SHA-1 (1), SHA-256 (2) or SHA-384 (4). A zone that has DS records of which blocky uses none is treated as Insecure, like an unsigned zone (RFC 4035 §5.2, RFC 6840 §5.2). In a zone that has a DS record that blocky uses, a signature of another algorithm is left out: a record set is validated with its other signatures, and fails validation if it has none (RFC 6840 §5.11).
 
 RSASHA256 and RSASHA512 keys are used with public exponents up to 2^32+1, RSASHA1 and RSASHA1-NSEC3-SHA1 keys with exponents up to 2^31-1. A signature made with a larger exponent does not verify, and a zone whose DS records name only keys with larger exponents, all of them in its DNSKEY record set, is treated as Insecure.
 
@@ -1745,7 +1835,7 @@ Recommendations:
 
 - Start with `cacheExpirationHours: 1` and increase if validation overhead is acceptable
 - Monitor upstream query count with the `maxUpstreamQueries` metric
-- Use `prefetching` in the caching resolver to pre-validate popular domains
+- Use `prefetching` in the caching resolver to keep the responses of popular domains in the cache; a prefetched response is validated when it is served, not before
 - Consider disabling for high-volume recursive resolvers if performance is critical
 
 ### Examples
@@ -1871,7 +1961,7 @@ When DNS64 is enabled, Blocky will:
 
 Blocky's DNS64 implementation complies with:
 
-- **RFC 6147** (DNS64 specification): Non-validating mode implementation
+- **RFC 6147** (DNS64 specification): Non-validating mode, and validating resolver mode (Section 5.5) when [DNSSEC validation](#dnssec-validation) is enabled, except that the AD bit is never set on a synthesized response
 - **RFC 6052** (IPv4-to-IPv6 address embedding): All six prefix lengths supported (/32, /40, /48, /56, /64, /96)
 - **RFC 8914** (Extended DNS Errors): Synthesized responses include EDE code 4 (Forged Answer)
 
@@ -1962,17 +2052,19 @@ You can configure a custom exclusion set using the `dns64.exclusionSet` paramete
         - 64:ff9b::/96   # Includes configured prefix
     ```
 
-### DNSSEC Handling (Non-Validating Mode)
+### DNSSEC Handling
 
-DNS64 operates in **non-validating mode** and handles DNSSEC as follows:
+DNS64 handles DNSSEC as follows:
 
+- **Validation**: With [DNSSEC validation](#dnssec-validation) enabled, the AAAA response and the A response are validated before synthesis, as any other response is (RFC 6147 Section 5.5); if either fails, SERVFAIL is returned and nothing is synthesized. Neither is validated for a client that sets the CD bit: unless it sets the DO bit too, synthesis goes on with the two responses as they are
 - **DO bit**: Copied from original AAAA query to A query (preserves client's DNSSEC request)
 - **CD bit**: Copied from original AAAA query to A query (preserves checking-disabled flag)
+- **DO and CD bits both set**: No synthesis, for a client that validates and synthesizes itself (RFC 6147 Section 5.5)
 - **AD bit**: Always **cleared** in synthesized responses (synthesis breaks authentication)
 - **Extended DNS Error**: Synthesized responses include EDE code 4 (Forged Answer)
 
-!!! info "Future: DNSSEC-Aware DNS64"
-    Future enhancement may implement RFC 6147 Section 3 (DNSSEC-aware operation), where DNS64 can validate DNSSEC signatures and set the AD bit appropriately for synthesized responses. The current non-validating mode is suitable for most deployments.
+!!! info "Future: AD Bit for Synthesized Responses"
+    Future enhancement may set the AD bit for synthesized responses whose AAAA and A responses both validated (RFC 6147 Section 5.5).
 
 ### Performance Considerations
 
@@ -1980,7 +2072,7 @@ DNS64 adds overhead to DNS resolution:
 
 - **Additional A query**: Every AAAA query that requires synthesis triggers an additional A query
 - **Caching is critical**: Enable caching to minimize upstream query load
-- **Cache hit rate**: With caching, most AAAA queries hit the cache and avoid synthesis overhead
+- **Cache hit rate**: With caching, a repeated query gets its AAAA and A responses from the cache; the synthesis itself is done for every query. The exceptions are a query with the CD bit set, whose responses the cache does not store, and one with RD clear, which does not use the cache
 
 !!! warning "Enable Caching for DNS64"
     DNS64 without caching will **double** upstream query load (one AAAA + one A per query). Blocky will log a warning if DNS64 is enabled without caching.
