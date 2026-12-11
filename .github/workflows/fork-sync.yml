@@ -43,4 +43,4 @@ jobs:
           GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
         shell: bash
         run: |
-          gh repo sync ${{ github.repository }} -b main
+          gh repo sync ${{ github.repository }}
