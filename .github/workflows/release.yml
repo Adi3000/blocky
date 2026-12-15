@@ -9,9 +9,26 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
+  check-secrets:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - id: check
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          CR_PAT: ${{ secrets.CR_PAT }}
+        run: |
+          if [[ "${{ github.repository_owner }}" == "0xERR0R" ]] || [[ -n "$DOCKER_USERNAME" && -n "$CR_PAT" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     runs-on: ubuntu-latest
-    if: github.repository_owner == '0xERR0R' || ( secrets.DOCKER_USERNAME != '' && secrets.CR_PAT != null )
+    needs: check-secrets
+    if: needs.check-secrets.outputs.should_run == 'true'
     permissions:
       # GoReleaser creates the draft release and uploads the archives.
       # The images are pushed with CR_PAT and DOCKER_TOKEN.
