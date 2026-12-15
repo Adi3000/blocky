@@ -11,7 +11,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    if: github.repository_owner == '0xERR0R'
+    if: github.repository_owner == '0xERR0R' || ( secrets.DOCKER_USERNAME != '' && secrets.CR_PAT != null )
     permissions:
       # GoReleaser creates the draft release and uploads the archives.
       # The images are pushed with CR_PAT and DOCKER_TOKEN.
@@ -39,7 +39,7 @@ jobs:
         id: docker_meta
         uses: docker/metadata-action@v6.2.0
         with:
-          images: spx01/blocky,ghcr.io/0xerr0r/blocky
+          images: ${{secrets.DOCKER_USERNAME}}/blocky,ghcr.io/${{github.repository_owner}}/blocky
 
       # No QEMU needed: the image is built by cross-compiling on the native
       # build platform (see Dockerfile), nothing runs in the target arch.
