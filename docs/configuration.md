@@ -563,7 +563,7 @@ rateLimit:
     - 192.168.0.0/16
 ```
 
-The limiter is a **token bucket** per client. Tokens refill at `rate` per second, capped at `burst`. Each query consumes one token. When the bucket is empty, the query is dropped.
+The limiter is a **token bucket** per client. Tokens refill at `rate` per second, capped at `burst`. Each query that reaches the resolver chain consumes one token (a message refused before it takes none: see [Queries that Blocky refuses](#queries-that-blocky-refuses)). When the bucket is empty, the query is dropped.
 
 - `rate` is the long-run sustained limit in queries/second.
 - `burst` is the bucket capacity — how many queries an idle client may spend at once before being throttled to `rate`. Optional; defaults to `rate × 2` if omitted or set to 0.
@@ -808,6 +808,10 @@ When a CNAME record is defined and a query matches that record, blocky will:
 The target resolution in step 2 goes through the regular resolver chain. If
 [rebinding protection](#dns-rebinding-protection) is enabled and the target resolves to a
 private IP via the general upstreams, add the target name to its allowlist.
+
+The query for the target is the client's query with the name of the target: its flags (RD, CD, AD), the DO bit and
+its EDNS options, such as an [ECS option](#edns-client-subnet-options), go to the upstream as they do for a name
+without a CNAME.
 
 The query for the CNAME is answered with what the resolution of the target ends with, as a client gets it that
 follows the CNAME itself ([RFC 6604 §3](https://www.rfc-editor.org/rfc/rfc6604#section-3)):
@@ -1664,6 +1668,12 @@ that a name has: when a full cache drops that list before the answers, the name 
 cache never more than its limit. Prefetching renews an answer with the subnet that it was asked for with, and
 counts the queries that each subnet's answer is given to on their own (`caching.prefetchThreshold`).
 
+An upstream can refuse a query for its client subnet (REFUSED), for example for a prefix that is longer than it takes.
+Blocky then asks that upstream again with an ECS option that has no address, a prefix length of 0
+([RFC 7871 §7.1.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.1.3)), so that the upstream adds no subnet of
+Blocky's own address either. The answer is one for the queries with that very subnet: for another subnet the upstream
+is asked with it.
+
 A reply of an upstream whose ECS option names another subnet than its query had is not taken
 ([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)), and neither is one with more than one ECS
 option to a query that has the option, or one to any query with more than one OPT record or with an OPT record
@@ -2249,6 +2259,9 @@ DNS64 adds overhead to DNS resolution:
 
 A query that Blocky does not serve is refused, on every listener, with the RCODE that says why:
 
+- NOTIMP for a NOTIFY, which Blocky does not implement
+  ([RFC 1996 §3.12](https://www.rfc-editor.org/rfc/rfc1996#section-3.12))
+- FORMERR for a query without a question
 - FORMERR for a query with more than one OPT record
   ([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1))
 - BADVERS, with an OPT record of version 0, for a query in another EDNS version than 0
@@ -2258,9 +2271,17 @@ A query that Blocky does not serve is refused, on every listener, with the RCODE
   ([RFC 6891 §6.1.2](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.2),
   [§7](https://www.rfc-editor.org/rfc/rfc6891#section-7))
 
-Such a query is not resolved, and no upstream is asked for it. It takes a token of the
-[rate limit](#rate-limiting-per-client-ip) and is in the [statistics](#statistics) as `REJECTED`. Its reply is given
-above the query log and the metrics, like that of `filtering` and `fqdnOnly`.
+Such a query is not resolved: no upstream is asked for its name. It takes a token of the
+[rate limit](#rate-limiting-per-client-ip) and is in the [statistics](#statistics) as `REJECTED`. It is refused below
+the [client name lookup](#client-name-lookup), so that the statistics have it under the name of its client: with
+`clientLookup.upstream` set, it waits for the reverse lookup of its address whenever Blocky does not hold that name,
+unless the rate limit drops it. Its reply has the question of the query, where it has one, and Blocky's own OPT record
+for a query with one. It is given above the query log and the metrics, like that of `filtering` and `fqdnOnly`.
+
+A message that is refused from its header, or that cannot be read, gets its reply, if any, before all of that, with or
+without a question: one whose header announces more than one question, more than one answer or authority record or
+more than two additional records, or one with another opcode than QUERY and NOTIFY. It takes no token of the rate
+limit and is not in the statistics.
 
 ## Healthcheck
 
