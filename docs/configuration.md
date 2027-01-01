@@ -656,6 +656,27 @@ This configuration will resolve:
 
 Custom DNS automatically resolves subdomains of defined domains. For example, with the above configuration, queries for `my.printer.lan` or `any.subdomain.of.printer.lan` will also resolve to `192.168.178.3`.
 
+To define only the subdomains of a domain, at any depth, start the name with `*.`. The name must be in quotes, as `*` has
+a special meaning in YAML:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      mapping:
+        "*.example.com": 192.168.178.3
+        nas.example.com: 192.168.178.4
+    ```
+
+This configuration will resolve:
+- `www.example.com` and `a.b.example.com` to `192.168.178.3`
+- `nas.example.com` and its subdomains to `192.168.178.4`, as the most specific name wins
+- `example.com` through the upstream resolvers
+
+If both `example.com` and `*.example.com` are defined, the first one is used for `example.com` and the second one for its
+subdomains. `*` is a wildcard only as the whole first label, so `www*.example.com` or `www.*.example.com` do not match
+other names. Wildcards also work in [`clientMapping`](#per-client-mapping) and in the [`zone`](#zone-file).
+
 ### Per-client mapping
 
 With `clientMapping`, a name can resolve differently depending on which client asks (split-horizon DNS). Each entry
@@ -700,7 +721,8 @@ entry, even with an empty mapping as above.
 The usual [subdomain resolution](#subdomain-resolution) tries the queried name first and then each parent. For a
 client with an entry, every one of those names is looked up in the client's entry first and then in `mapping` and
 `zone`; the most specific name found anywhere answers. So the most specific name wins, and on the same name the
-client's entry wins:
+client's entry wins. For the subdomains of `home.lan`, `*.home.lan` is more specific than `home.lan`, so a `*.home.lan` in
+`mapping` wins over a `home.lan` in the client's entry:
 
 !!! example
 
@@ -839,7 +861,7 @@ follows the CNAME itself ([RFC 6604 §3](https://www.rfc-editor.org/rfc/rfc6604#
 
 ### Reverse DNS
 
-Blocky automatically creates reverse DNS (PTR) records for all defined A and AAAA records. This allows reverse lookups from IP addresses to domain names.
+Blocky automatically creates reverse DNS (PTR) records for all defined A and AAAA records. This allows reverse lookups from IP addresses to domain names. The records of a [wildcard](#subdomain-resolution) have no reverse DNS records.
 
 ### Filtering Unmapped Types
 
@@ -896,6 +918,36 @@ If not found and if `fallbackUpstream` was set to `true`, the original query "bl
 All unqualified host names (e.g. "test") will be redirected to the DNS server at 168.168.0.1.
 
 One usecase for `fallbackUpstream` is when having split DNS for internal and external (internet facing) users, but not all subdomains are listed in the internal domain.
+
+### Per-client conditional mapping
+
+With `clientMapping`, a domain is redirected only for particular clients, or to another resolver for them. Each entry is
+keyed by the clients it applies to and holds a mapping in the same format as `mapping`:
+
+!!! example
+
+    ```yaml
+    conditional:
+      mapping:
+        # every client, guests included
+        printer.home.example: 10.0.0.5
+      clientMapping:
+        # every other client can resolve the whole internal domain
+        0.0.0.0/0,::/0:
+          home.example: 10.0.0.5
+        # the guest network can't
+        192.168.0.0/24: {}
+    ```
+
+    A client in `192.168.0.0/24` gets `printer.home.example` from 10.0.0.5. Its query for `nas.home.example` goes to the
+    [upstream resolvers](#upstream-groups) like any other. All other clients get both names from 10.0.0.5.
+
+Clients are identified as in [`customDNS.clientMapping`](#per-client-mapping), and exactly one entry applies to a
+client: the most specific one that matches it. `mapping` applies to every client in addition to its entry. The most
+specific domain found in either of them wins, and on the same domain the client's entry wins.
+
+`rewrite` and `fallbackUpstream` apply to every client. What a client's entry redirects bypasses the [cache](#caching),
+so clients with different entries never get each other's answers.
 
 ## Client name lookup
 
